@@ -1,0 +1,41 @@
+#include <SPI.h> // Sender
+#include <LoRa.h>
+
+#define SS_PIN   10
+#define RST_PIN  9
+#define DIO0_PIN 2
+
+int counter = 0;
+
+void setup() {
+  Serial.begin(9600);
+
+  LoRa.setPins(SS_PIN, RST_PIN, DIO0_PIN);
+
+  if (!LoRa.begin(433E6)) {
+    Serial.println("LoRa init failed!");
+    while (1);
+  }
+
+  // Long-range settings
+  LoRa.setSpreadingFactor(12);
+  LoRa.enableCrc();
+
+  Serial.println("LoRa Sender Ready");
+}
+
+void loop() {
+  LoRa.beginPacket();
+  LoRa.print("mark is the goat #");
+  LoRa.print(counter);
+  LoRa.endPacket();
+
+  Serial.print("Sent: mark is the goat #");
+  Serial.println(counter);
+
+  counter++;
+
+  delay(2000);
+}
+
+
