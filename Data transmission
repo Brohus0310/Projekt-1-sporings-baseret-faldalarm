@@ -1,41 +1,308 @@
-#include <SPI.h> // Sender
+#include <SPI.h>
 #include <LoRa.h>
 
-#define SS_PIN   10
-#define RST_PIN  9
-#define DIO0_PIN 2
+// =============================================
+// ONE-WAY LORA RECEIVER - ARDUINO NANO MATTER
+// =============================================
 
-int counter = 0;
+// Pins
+#define LORA_CS    10
+#define LORA_RST    9
+#define LORA_DIO0   2
 
-void setup() {
-  Serial.begin(9600);
+// Radio settings
+const long FREQUENCY = 433175000L;
 
-  LoRa.setPins(SS_PIN, RST_PIN, DIO0_PIN);
+// Test settings
+const int DISTANCES[] = {500, 1000, 2000};
+const int NUM_TRIALS = 10;
 
-  if (!LoRa.begin(433E6)) {
-    Serial.println("LoRa init failed!");
-    while (1);
+const unsigned long INTERVAL_MS = 35000UL;
+const unsigned long FINISH_MARGIN_MS = 12000UL;
+
+// Results
+struct RxResult {
+  bool received;
+  unsigned long receiveMs;
+  int rssi;
+  float snr;
+};
+
+RxResult results[NUM_TRIALS];
+
+bool haveTest = false;
+bool finished = false;
+
+unsigned int currentRun = 0;
+int distanceIndex = 0;
+int highestTrial = -1;
+
+unsigned long finishDeadline = 0;
+
+// =============================================
+// CONFIGURE RADIO
+// =============================================
+void configureRadio() {
+  LoRa.setPins(LORA_CS, LORA_RST, LORA_DIO0);
+
+  if (!LoRa.begin(FREQUENCY)) {
+    Serial.println("ERROR: LoRa initialization failed");
+
+    while (true) {
+      delay(1000);
+    }
   }
 
-  // Long-range settings
+  // Exactly the same settings as sender
   LoRa.setSpreadingFactor(12);
+  LoRa.setSignalBandwidth(62500);
+  LoRa.setCodingRate4(8);
+  LoRa.setPreambleLength(12);
+  LoRa.setSyncWord(0x12);
   LoRa.enableCrc();
-
-  Serial.println("LoRa Sender Ready");
 }
 
+// =============================================
+// RESET RESULTS
+// =============================================
+void resetResults() {
+  for (int i = 0; i < NUM_TRIALS; i++) {
+    results[i] = RxResult{};
+  }
+
+  highestTrial = -1;
+  finished = false;
+}
+
+// =============================================
+// PRINT RECEIVER RESULTS
+// =============================================
+void printResults(bool finalReport) {
+  if (!haveTest) {
+    Serial.println("No packets received yet.");
+    return;
+  }
+
+  Serial.println();
+  Serial.println("===== RECEIVER RESULTS =====");
+
+  Serial.print("Distance: ");
+  Serial.print(DISTANCES[distanceIndex]);
+  Serial.println(" m");
+
+  Serial.print("Run ID: ");
+  Serial.println(currentRun);
+
+  Serial.println(
+    finalReport ? "FINAL REPORT" : "TEST IN PROGRESS"
+  );
+
+  Serial.println(
+    "trial,status,rx_uptime_ms,rssi_dbm,snr_db"
+  );
+
+  int receivedCount = 0;
+
+  for (int i = 0; i < NUM_TRIALS; i++) {
+    Serial.print(i);
+    Serial.print(",");
+
+    if (results[i].received) {
+      receivedCount++;
+
+      Serial.print("RECEIVED,");
+      Serial.print(results[i].receiveMs);
+      Serial.print(",");
+      Serial.print(results[i].rssi);
+      Serial.print(",");
+      Serial.println(results[i].snr, 1);
+
+    } else if (finalReport || i < highestTrial) {
+      Serial.println("LOST,,,");
+
+    } else {
+      Serial.println("PENDING,,,");
+    }
+  }
+
+  Serial.println();
+
+  Serial.print("Packets received: ");
+  Serial.print(receivedCount);
+  Serial.print("/");
+  Serial.println(NUM_TRIALS);
+
+  if (finalReport) {
+    Serial.print("Packet Delivery Rate: ");
+    Serial.print(receivedCount * 100.0f / NUM_TRIALS, 1);
+    Serial.println("%");
+  } else {
+    Serial.println("PDR: Test not finished");
+  }
+
+  Serial.println("============================");
+}
+
+// =============================================
+// HANDLE RECEIVED PACKET
+// =============================================
+void handlePacket() {
+  unsigned long receiveTime = millis();
+
+  // Read signal quality before another packet
+  int packetRSSI = LoRa.packetRssi();
+  float packetSNR = LoRa.packetSnr();
+
+  char buffer[32];
+  int n = 0;
+
+  while (LoRa.available()) {
+    char c = (char)LoRa.read();
+
+    if (n < (int)sizeof(buffer) - 1) {
+      buffer[n++] = c;
+    }
+  }
+
+  buffer[n] = '\0';
+
+  unsigned int receivedRun;
+  int receivedDistanceIndex;
+  int receivedTrial;
+  char extra;
+
+  int parsed = sscanf(
+    buffer,
+    "T,%u,%d,%d%c",
+    &receivedRun,
+    &receivedDistanceIndex,
+    &receivedTrial,
+    &extra
+  );
+
+  if (parsed != 3 ||
+      receivedDistanceIndex < 0 ||
+      receivedDistanceIndex > 2 ||
+      receivedTrial < 0 ||
+      receivedTrial >= NUM_TRIALS) {
+
+    Serial.print("Ignored packet: ");
+    Serial.println(buffer);
+    return;
+  }
+
+  // -------------------------------------------
+  // NEW TEST DETECTED
+  // -------------------------------------------
+  if (!haveTest ||
+      receivedRun != currentRun ||
+      receivedDistanceIndex != distanceIndex) {
+
+    if (haveTest && !finished) {
+      Serial.println("Previous test interrupted");
+      printResults(false);
+    }
+
+    currentRun = receivedRun;
+    distanceIndex = receivedDistanceIndex;
+    haveTest = true;
+
+    resetResults();
+
+    Serial.println();
+    Serial.print("NEW TEST DETECTED: ");
+    Serial.print(DISTANCES[distanceIndex]);
+    Serial.println(" metres");
+  }
+
+  // -------------------------------------------
+  // RECORD PACKET
+  // -------------------------------------------
+  if (!results[receivedTrial].received) {
+    results[receivedTrial].received = true;
+    results[receivedTrial].receiveMs = receiveTime;
+    results[receivedTrial].rssi = packetRSSI;
+    results[receivedTrial].snr = packetSNR;
+  }
+
+  if (receivedTrial > highestTrial) {
+    highestTrial = receivedTrial;
+  }
+
+  // Calculate expected end of test.
+  // Works even if the last packet is missing.
+  unsigned long remaining =
+    NUM_TRIALS - 1 - receivedTrial;
+
+  finishDeadline =
+    receiveTime +
+    remaining * INTERVAL_MS +
+    FINISH_MARGIN_MS;
+
+  Serial.println();
+  Serial.print("RECEIVED PACKET ");
+  Serial.print(receivedTrial + 1);
+  Serial.print("/");
+  Serial.println(NUM_TRIALS);
+
+  Serial.print("RSSI: ");
+  Serial.print(packetRSSI);
+  Serial.println(" dBm");
+
+  Serial.print("SNR: ");
+  Serial.print(packetSNR, 1);
+  Serial.println(" dB");
+
+  // NO ACK TRANSMISSION
+
+  if (receivedTrial == NUM_TRIALS - 1 &&
+      !finished) {
+    finished = true;
+    printResults(true);
+  }
+}
+
+// =============================================
+// SETUP
+// =============================================
+void setup() {
+  Serial.begin(115200);
+
+  resetResults();
+  configureRadio();
+
+  Serial.println();
+  Serial.println("ONE-WAY LORA RECEIVER READY");
+  Serial.println("433.175 MHz | SF12 | BW 62.5 kHz");
+  Serial.println("CRC enabled");
+  Serial.println("Waiting for incoming messages...");
+}
+
+// =============================================
+// LOOP
+// =============================================
 void loop() {
-  LoRa.beginPacket();
-  LoRa.print("mark is the goat #");
-  LoRa.print(counter);
-  LoRa.endPacket();
+  int packetSize = LoRa.parsePacket();
 
-  Serial.print("Sent: mark is the goat #");
-  Serial.println(counter);
+  if (packetSize > 0) {
+    handlePacket();
+  }
 
-  counter++;
+  // Finish the test if the final packet
+  // was not received.
+  if (haveTest &&
+      !finished &&
+      (long)(millis() - finishDeadline) >= 0) {
 
-  delay(2000);
+    finished = true;
+
+    Serial.println("TEST WINDOW COMPLETED");
+    printResults(true);
+  }
+
+  // Manual report from Serial Monitor
+  if (Serial.available()) {
+    while (Serial.available()) Serial.read();
+    printResults(finished);
+  }
 }
-
-
