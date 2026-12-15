@@ -38,6 +38,7 @@ unsigned long stopModtaget = 0;
 unsigned long sidsteFaldpakke = 0;
 char lat[16] = "";
 char lon[16] = "";
+char temperatur[8] = "";
 
 // ---------------- Sensorindstillinger ----------------
 
@@ -85,8 +86,8 @@ void laesGPS() {
   // TinyGPS++ samler tegnene til bl.a. breddegrad og længdegrad.
   while (Serial1.available()) {
     char tegn = Serial1.read();
-gps.encode(tegn);
-Serial.write(tegn);
+    gps.encode(tegn);
+    Serial.write(tegn);
   }
 }
 
@@ -102,7 +103,7 @@ void startRadio() {
   // Disse radioindstillinger passer til jeres modtager.
   LoRa.setTxPower(20);
   LoRa.setSpreadingFactor(12);
-  LoRa.setSignalBandwidth(62500);
+  LoRa.setSignalBandwidth(125E3);
   LoRa.setCodingRate4(8);
   LoRa.setPreambleLength(12);
   LoRa.setSyncWord(0x12);
@@ -155,6 +156,14 @@ void startFald(bool test) {
   sidsteLydskift = millis();
   faldSkalSendes = true;
   okAfventer = false;
+  // Aflæs temperaturen fra BMP280
+  float tempC = bmp.readTemperature();
+
+  // Konverter temperaturen til tekst med én decimal
+  temperatur[0] = '\0';
+  if (isfinite(tempC)) {
+    dtostrf(tempC, 1, 1, temperatur);
+  }
   gpsMangler = !test;
   lat[0] = lon[0] = '\0';
   if (test) {
@@ -201,7 +210,8 @@ void haandterRadio() {
 
   // Gentag et ubesvaret fald med god afstand, hvis den første pakke gik tabt.
   if (!faldSkalSendes && !(lokalAlarm && millis() - sidsteFaldpakke >= 300000UL)) return;
-  snprintf(tekst, sizeof(tekst), "%s,%s,1,%s", lat, lon, alarmId);
+  snprintf(tekst, sizeof(tekst), "%s,%s,1,%s,%s",
+         lat, lon, alarmId, temperatur);
   if (!sendTekst(tekst)) return;
   faldSkalSendes = false;
   sidsteFaldpakke = millis();
@@ -462,26 +472,26 @@ void setup() {
   Serial.println("Skriv f for at sende et testfald.");
 }
 
-  // ============================================================
-  // LOOP – KØRER HELE TIDEN
-  // ============================================================
+// ============================================================
+// LOOP – KØRER HELE TIDEN
+// ============================================================
 
-  void loop() {
-    maalOgTjekFald();
-    laesGPS();
-    static unsigned long sidsteGpsTjek = 0;
-if (millis() - sidsteGpsTjek >= 2000) {
-  sidsteGpsTjek = millis();
+void loop() {
+  maalOgTjekFald();
+  laesGPS();
+  static unsigned long sidsteGpsTjek = 0;
+  if (millis() - sidsteGpsTjek >= 2000) {
+    sidsteGpsTjek = millis();
 
-  Serial.print("GPS-tegn: ");
-  Serial.print(gps.charsProcessed());
-  Serial.print(" | Gyldige GPS-beskeder: ");
-  Serial.print(gps.passedChecksum());
-  Serial.print(" | Frisk position: ");
-  Serial.println(gps.location.isValid() && gps.location.age() <= 5000 ? "JA" : "NEJ");
-}
-
-    if (Serial.available() && Serial.read() == 'f') startFald(true);
-    opdaterBrugerlyd();
-    haandterRadio();
+    Serial.print("GPS-tegn: ");
+    Serial.print(gps.charsProcessed());
+    Serial.print(" | Gyldige GPS-beskeder: ");
+    Serial.print(gps.passedChecksum());
+    Serial.print(" | Frisk position: ");
+    Serial.println(gps.location.isValid() && gps.location.age() <= 5000 ? "JA" : "NEJ");
   }
+
+  if (Serial.available() && Serial.read() == 'f') startFald(true);
+  opdaterBrugerlyd();
+  haandterRadio();
+}

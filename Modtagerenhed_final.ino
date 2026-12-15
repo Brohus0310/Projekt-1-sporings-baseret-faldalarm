@@ -7,16 +7,25 @@ const int piezoPin = D3;
 const int alarmKnap = A1;
 LiquidCrystal_I2C lcd(0x3F, 20, 4);
 
-// Modtageren kan vente, bippe eller vise positionen med lyden stoppet.
-enum AlarmTilstand { VENTER,
-                     BIPPER,
-                     LYD_STOPPET };
+enum AlarmTilstand { VENTER, BIPPER, LYD_STOPPET };
 AlarmTilstand tilstand = VENTER;
 
 unsigned long sidsteBip = 0;
 unsigned long faldStart = 0;
 unsigned long sidstVistSekund = 0;
 
+// Nederste linje på displayet
+char temperaturLinje[21] = "Temperatur: --";
+bool visStopBesked = false;
+unsigned long stopTid = 0;
+
+char alarmId[9] = "";
+bool stopAfventer = false;
+bool stopSendt = false;
+unsigned long sidsteStop = 0;
+
+bool radioSender = false;
+unsigned long sidsteTxTjek = 0;
 
 // ---------------- Display ----------------
 
@@ -34,23 +43,34 @@ void visStartskaerm() {
   skrivLinje(3, "");
 }
 
+void visPosition(const char *lat, const char *lon) {
+  if (!*lat) {
+    skrivLinje(1, "Afventer GPS...");
+    skrivLinje(2, "");
+    return;
+  }
+
+  char linje[21];
+  snprintf(linje, sizeof(linje), "Lat: %s", lat);
+  skrivLinje(1, linje);
+  snprintf(linje, sizeof(linje), "Lon: %s", lon);
+  skrivLinje(2, linje);
+}
 
 // ---------------- Alarm og knap ----------------
 
 void bip() {
-  tone(piezoPin, 4000, 400);  // 4000 Hz i 400 ms
+  tone(piezoPin, 4000, 400);
   sidsteBip = millis();
 }
 
 // Et langt tryk tæller kun én gang.
-// Knappen skal have været sluppet i 30 ms, før næste tryk tæller.
 bool nytKnaptryk() {
   static bool klar = true;
   static unsigned long sidstNede = 0;
 
   if (digitalRead(alarmKnap) == LOW) {
     sidstNede = millis();
-
     if (klar) {
       klar = false;
       return true;
@@ -58,20 +78,51 @@ bool nytKnaptryk() {
   } else if (millis() - sidstNede >= 30) {
     klar = true;
   }
-
   return false;
 }
 
-char alarmId[9] = "";
-bool stopAfventer = false;
-bool stopSendt = false;
-unsigned long sidsteStop = 0;
+void opdaterAlarm() {
+  if (nytKnaptryk()) {
+    if (tilstand == BIPPER) {
+      // Første tryk stopper lyden og gør STOP-pakken klar.
+      noTone(piezoPin);
+      tilstand = LYD_STOPPET;
+      stopAfventer = true;
+      stopSendt = false;
 
-// parsePacket() kan skifte radioen til modtagelse. Kald den først efter TX.
-// beginPacket() returnerer 0, mens radioen sender. Når den er færdig,
-// klargør kaldet FIFO'en; derefter kan vi trygt gå tilbage til modtagelse.
-bool radioSender = false;
-unsigned long sidsteTxTjek = 0;
+      skrivLinje(3, "Alarm stoppet");
+      stopTid = millis();
+      visStopBesked = true;
+
+    } else if (tilstand == LYD_STOPPET) {
+      // Andet tryk går direkte tilbage til startskærmen.
+      tilstand = VENTER;
+      visStopBesked = false;
+      visStartskaerm();
+    }
+  }
+
+  // Gendan temperaturen efter 3 sekunder uden at blokere radioen.
+  if (visStopBesked && millis() - stopTid >= 3000UL) {
+    visStopBesked = false;
+    skrivLinje(3, temperaturLinje);
+  }
+
+  if (tilstand == BIPPER && millis() - sidsteBip >= 600) bip();
+
+  if (tilstand != VENTER) {
+    unsigned long sek = (millis() - faldStart) / 1000;
+    if (sek != sidstVistSekund) {
+      sidstVistSekund = sek;
+      char tid[16];
+      snprintf(tid, sizeof(tid), "%02lu:%02lu", sek / 60, sek % 60);
+      lcd.setCursor(7, 0);
+      lcd.print(tid);
+    }
+  }
+}
+
+// ---------------- LoRa ----------------
 
 bool radioKlar() {
   if (!radioSender) return true;
@@ -104,90 +155,70 @@ bool laesPakke(char *tekst, int kapacitet) {
   return true;
 }
 
-
-void opdaterAlarm() {
-  if (nytKnaptryk()) {
-    if (tilstand == BIPPER) {
-      noTone(piezoPin);
-      tilstand = LYD_STOPPET;
-      stopAfventer = true;
-      stopSendt = false;
-      skrivLinje(3, "Afventer STOP-svar");
-    } else if (tilstand == LYD_STOPPET) {
-      tilstand = VENTER;
-      visStartskaerm();
-      if (stopAfventer) skrivLinje(3, "Afventer STOP-svar");
-    }
-  }
-
-  if (tilstand == BIPPER && millis() - sidsteBip >= 600) bip();
-  if (tilstand != VENTER) {
-    unsigned long sek = (millis() - faldStart) / 1000;
-    if (sek != sidstVistSekund) {
-      sidstVistSekund = sek;
-      char tid[16];
-      snprintf(tid, sizeof(tid), "%02lu:%02lu", sek / 60, sek % 60);
-      lcd.setCursor(7, 0);
-      lcd.print(tid);
-    }
-  }
-}
-
-void visPosition(const char *lat, const char *lon) {
-  if (!*lat) {
-    skrivLinje(1, "Afventer GPS...");
-    skrivLinje(2, "");
-    return;
-  }
-  char linje[21];
-  snprintf(linje, sizeof(linje), "Lat: %s", lat);
-  skrivLinje(1, linje);
-  snprintf(linje, sizeof(linje), "Lon: %s", lon);
-  skrivLinje(2, linje);
-}
-
 void modtagBesked() {
   char tekst[64];
   if (!laesPakke(tekst, sizeof(tekst))) return;
+
+  // Kvitteringen stopper gensendelse uden at ændre displayet.
   if (strncmp(tekst, "OK,", 3) == 0) {
     if (stopAfventer && strcmp(tekst + 3, alarmId) == 0) {
       stopAfventer = false;
-      skrivLinje(3, "Begge stoppet: OK");
     }
     return;
   }
 
-  // Forvent lat,lon,1,ID. Begge koordinater kan være tomme før GPS-fix.
+  // Faldpakke: lat,lon,1,ID,temperatur
   char *lat = tekst;
   char *komma = strchr(lat, ',');
   if (!komma) return;
   *komma = '\0';
+
   char *lon = komma + 1;
   komma = strchr(lon, ',');
   if (!komma) return;
   *komma = '\0';
+
   char *rest = komma + 1;
   if (strncmp(rest, "1,", 2) != 0 || (!*lat != !*lon)) return;
+
   char *id = rest + 2;
+  char *temperatur = strchr(id, ',');
+  if (temperatur) {
+    *temperatur = '\0';
+    temperatur++;
+  }
   if (strlen(id) != 8 || strspn(id, "0123456789ABCDEF") != 8) return;
 
+  // Kun et nyt fald starter alarmen og nulstiller tælleren.
   if (strcmp(id, alarmId) != 0) {
     strcpy(alarmId, id);
     stopAfventer = false;
+    visStopBesked = false;
+    strcpy(temperaturLinje, "Temperatur: --");
     tilstand = BIPPER;
     bip();
     faldStart = millis();
     sidstVistSekund = 0;
     skrivLinje(0, "FALD!  00:00");
-    skrivLinje(3, "Tryk for at stoppe");
   }
-  // Gentagne pakker for samme ID må ikke genstarte lyd eller tæller.
-  if (tilstand != VENTER) visPosition(lat, lon);
+
+  // Ignorer gentagelser af et fald efter andet knaptryk.
+  if (tilstand == VENTER) return;
+
+  visPosition(lat, lon);
+
+  // Gem temperaturen, også hvis der står "Alarm stoppet".
+  if (temperatur && *temperatur) {
+    snprintf(temperaturLinje, sizeof(temperaturLinje),
+             "Temperatur: %.5s %cC", temperatur, 223);
+  }
+  if (!visStopBesked) skrivLinje(3, temperaturLinje);
 }
 
 void sendStopHvisNoedvendigt() {
   if (!stopAfventer) return;
   if (stopSendt && millis() - sidsteStop < 15000UL) return;
+
   char tekst[16];
   snprintf(tekst, sizeof(tekst), "STOP,%s", alarmId);
   if (sendTekst(tekst)) {
@@ -213,9 +244,7 @@ void setup() {
   lcd.backlight();
   visStartskaerm();
 
-  // LoRa: CS på D10, reset på D9 og DIO0 på D2.
   LoRa.setPins(10, 9, 2);
-
   if (!LoRa.begin(433175000L)) {
     skrivLinje(0, "LoRa-fejl");
     skrivLinje(1, "Tjek kabling");
@@ -223,7 +252,7 @@ void setup() {
   }
 
   LoRa.setSpreadingFactor(12);
-  LoRa.setSignalBandwidth(62500);
+  LoRa.setSignalBandwidth(125E3);
   LoRa.setCodingRate4(8);
   LoRa.setPreambleLength(12);
   LoRa.setSyncWord(0x12);
